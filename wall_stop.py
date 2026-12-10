@@ -102,7 +102,9 @@ async def wait_for_sensor(hub, port, max_age, reader):
         if not hub.connected:
             raise RuntimeError("WeDo hub disconnected while waiting for sensor")
         try:
-            return distance_reading(hub, port, max_age)
+            distance = distance_reading(hub, port, max_age)
+            print(f"Distance reading: {distance}")
+            return distance
         except (HubError, StaleReadingError):
             pass
         except RuntimeError:
@@ -186,18 +188,27 @@ async def run(args):
     if args.mode == "drive" and args.wedo.lower() == args.cube.lower():
         raise ValueError("WeDo and Circuit Cube addresses must differ")
     devices = await discover()
+    print("devices", devices)
+
     wedo_device = select_device(devices, args.wedo, (HubKind.LEGO,))
+    print("wedo_device", wedo_device)
+
     cube_device = None
     if args.mode == "drive":
         cube_device = select_device(devices, args.cube,
                                     (HubKind.CIRCUIT_CUBE, HubKind.POSSIBLE_CIRCUIT_CUBE))
+        print("cube_device", cube_device)
+
         if cube_device.kind == HubKind.POSSIBLE_CIRCUIT_CUBE and not args.confirm_cube:
             raise ValueError("Unidentified UART device: verify it is a Circuit Cube and use --confirm-cube")
         if cube_device.kind == HubKind.CIRCUIT_CUBE and args.confirm_cube:
             raise ValueError("--confirm-cube is only for an unidentified UART device")
 
+        # exit(1)
+
     async with Hub(wedo_device) as wedo:
         reader = asyncio.create_task(consume_readings(wedo, display=args.mode == "observe"))
+        print("reader", reader)
         try:
             await wait_for_sensor(wedo, args.sensor_port, args.sensor_timeout, reader)
             if args.mode == "observe":
