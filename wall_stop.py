@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Observe a WeDo distance sensor or drive a Circuit Cube towards a wall."""
+
+import argparse
+import asyncio
+import contextlib
+import sys
+import time
+
+from motoloom import Hub, HubError, HubKind, discover
+
+
+class StaleReadingError(RuntimeError):
+    pass
+
+
+def positive_seconds(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a number") from error
+    if not 0 < seconds <= 30:
+        raise argparse.ArgumentTypeError("must be greater than 0 and at most 30 seconds")
+    return seconds
+
+
+def motor_power(value: str) -> int:
+    try:
+        power = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be an integer") from error
+    if not 1 <= abs(power) <= 30:
+        raise argparse.ArgumentTypeError("must be between -30 and 30, excluding zero")
+    return power
+
+
+def parser() -> argparse.ArgumentParser:
+    result = argparse.ArgumentParser(description=__doc__)
+    result.add_argument("--wedo", required=True, help="WeDo Bluetooth address")
+    result.add_argument("--sensor-port", type=str.upper, choices=("A", "B"), default="A")
+    result.add_argument("--sensor-timeout", type=positive_seconds, default=2.0,
+                        help="Maximum age of a distance notification in seconds (default: 2)")
+    modes = result.add_subparsers(dest="mode", required=True)
+    modes.add_parser("observe", help="Print sensor readings without connecting to the motors")
+    drive = modes.add_parser("drive", help="Drive until the calibrated threshold is reached")
+    drive.add_argument("--cube", required=True, help="Circuit Cube Bluetooth address")
+    drive.add_argument("--confirm-cube", action="store_true",
+                       help="Confirm an unidentified UART device is a Circuit Cube")
+    drive.add_argument("--power-a", type=motor_power, required=True,
+                       help="Signed forward power for Cube motor A (-30..-1 or 1..30)")
+    drive.add_argument("--power-b", type=motor_power, required=True,
+                       help="Signed forward power for Cube motor B (-30..-1 or 1..30)")
+    drive.add_argument("--threshold", type=int, choices=range(11), required=True,
+                       help="Calibrated stopping value on the 0–10 sensor scale")
+    drive.add_argument("--near-is", choices=("lower", "higher"), required=True,
+                       help="Whether readings decrease or increase when approaching the wall")
+    drive.add_argument("--max-seconds", type=positive_seconds, default=5.0,
+                       help="Maximum driving time (default: 5 seconds; maximum: 30)")
+    return result
+
+
+def select_device(devices, address, kinds):
+    device = next((item for item in devices if item.address.lower() == address.lower()), None)
+    if device is None:
+        raise RuntimeError(f"No supported hub found at {address}; check its address and power")
+    if device.kind not in kinds:
+        raise RuntimeError(f"Unexpected hub type at {address}: {device.kind.value}")
+    return device
+
+
+async def consume_readings(hub, *, display=False):
+    async for reading in hub.readings():
+        if display and reading.kind == "distance":
+            print(f"port {reading.port}: distance={reading.value} "
+                  f"(timestamp {reading.timestamp:.2f})", flush=True)
+
+
+def check_reader(task):
+    if task.done():
+        task.result()
+        raise RuntimeError("Sensor stream ended unexpectedly")
+
+
+def distance_reading(hub, port, max_age):
+    if not hub.connected:
+        raise RuntimeError("WeDo hub disconnected")
+    if hub.peripherals.get(port) != "distance":
+        raise RuntimeError(f"No distance sensor attached to WeDo port {port}")
+    reading = hub.reading(port, "distance")
+    if (isinstance(reading.value, bool) or not isinstance(reading.value, int)
+            or not 0 <= reading.value <= 10):
+        raise RuntimeError(f"Invalid distance reading on {port}: {reading.value!r}")
+    if not 0 <= time.monotonic() - reading.timestamp <= max_age:
+        raise StaleReadingError(f"Distance reading on {port} is stale")
+    return reading.value
+
+
+async def wait_for_sensor(hub, port, max_age, reader):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        check_reader(reader)
+        if not hub.connected:
+            raise RuntimeError("WeDo hub disconnected while waiting for sensor")
+        try:
+            return distance_reading(hub, port, max_age)
+        except (HubError, StaleReadingError):
+            pass
+        except RuntimeError:
+            if hub.peripherals.get(port) == "distance":
+                raise
+        await asyncio.sleep(0.05)
+    raise RuntimeError(f"No fresh distance reading on WeDo port {port} within 10 seconds")
+
+
+def reached(value, threshold, near_is):
+    return value <= threshold if near_is == "lower" else value >= threshold
+
+
+async def monitor(wedo, cube, port, threshold, near_is, max_age, reader):
+    last_value = None
+    while True:
+        check_reader(reader)
+        if not cube.connected:
+            raise RuntimeError("Circuit Cube disconnected; motors may still be running")
+        value = distance_reading(wedo, port, max_age)
+        if value != last_value:
+            print(f"Distance: {value}", flush=True)
+            last_value = value
+        if reached(value, threshold, near_is):
+            return value
+        await asyncio.sleep(0.05)
+
+
+async def start_motors(cube, power_a, power_b):
+    await cube.start_motor("A", power_a)
+    await cube.start_motor("B", power_b)
+
+
+async def drive_to_wall(wedo, cube, args, reader):
+    value = await wait_for_sensor(wedo, args.sensor_port, args.sensor_timeout, reader)
+    if reached(value, args.threshold, args.near_is):
+        print(f"Already at stopping threshold (distance {value}); motors not started.")
+        return
+
+    start_time = time.monotonic()
+    watcher = asyncio.create_task(monitor(wedo, cube, args.sensor_port, args.threshold,
+                                          args.near_is, args.sensor_timeout, reader))
+    starter = asyncio.create_task(start_motors(cube, args.power_a, args.power_b))
+    try:
+        done, _ = await asyncio.wait((watcher, starter), timeout=args.max_seconds,
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if starter in done:
+            starter.result()
+        if watcher in done:
+            value = watcher.result()
+            print(f"Stopping at distance {value}.")
+            return
+        if starter not in done:
+            raise RuntimeError("Maximum driving time reached while starting motors")
+        # The first wait may have spent part of the driving budget starting motors.
+        remaining = args.max_seconds - (time.monotonic() - start_time)
+        if remaining <= 0:
+            raise RuntimeError("Maximum driving time reached")
+        try:
+            value = await asyncio.wait_for(asyncio.shield(watcher), timeout=remaining)
+        except asyncio.TimeoutError as error:
+            raise RuntimeError("Maximum driving time reached before the wall") from error
+        print(f"Stopping at distance {value}.")
+    finally:
+        for task in (starter, watcher):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(starter, watcher, return_exceptions=True)
+        failures = []
+        for port in ("A", "B"):
+            try:
+                await asyncio.wait_for(cube.stop_motor(port), timeout=2)
+            except Exception as error:
+                failures.append(f"{port}: {error}")
+        if failures:
+            raise RuntimeError("Could not stop motor(s); switch off the Cube: "
+                               + "; ".join(failures))
+
+
+async def run(args):
+    if args.mode == "drive" and args.wedo.lower() == args.cube.lower():
+        raise ValueError("WeDo and Circuit Cube addresses must differ")
+    devices = await discover()
+    wedo_device = select_device(devices, args.wedo, (HubKind.LEGO,))
+    cube_device = None
+    if args.mode == "drive":
+        cube_device = select_device(devices, args.cube,
+                                    (HubKind.CIRCUIT_CUBE, HubKind.POSSIBLE_CIRCUIT_CUBE))
+        if cube_device.kind == HubKind.POSSIBLE_CIRCUIT_CUBE and not args.confirm_cube:
+            raise ValueError("Unidentified UART device: verify it is a Circuit Cube and use --confirm-cube")
+        if cube_device.kind == HubKind.CIRCUIT_CUBE and args.confirm_cube:
+            raise ValueError("--confirm-cube is only for an unidentified UART device")
+
+    async with Hub(wedo_device) as wedo:
+        reader = asyncio.create_task(consume_readings(wedo, display=args.mode == "observe"))
+        try:
+            await wait_for_sensor(wedo, args.sensor_port, args.sensor_timeout, reader)
+            if args.mode == "observe":
+                print("Move an object towards and away from the sensor; Ctrl+C to exit.", flush=True)
+                await reader
+            else:
+                async with Hub(cube_device, confirm_circuit_cube=args.confirm_cube) as cube:
+                    await drive_to_wall(wedo, cube, args, reader)
+        finally:
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reader
+
+
+def main():
+    args = parser().parse_args()
+    try:
+        asyncio.run(run(args))
+    except KeyboardInterrupt:
+        print("\nInterrupted; switch off the Cube if motors are still running.", file=sys.stderr)
+    except (HubError, RuntimeError, ValueError, OSError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
