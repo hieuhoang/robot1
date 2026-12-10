@@ -6,8 +6,9 @@ import asyncio
 import contextlib
 import sys
 import time
+from collections.abc import Collection, Iterable
 
-from motoloom import Hub, HubError, HubKind, discover
+from motoloom import DiscoveredHub, Hub, HubError, HubKind, discover
 
 
 class StaleReadingError(RuntimeError):
@@ -59,7 +60,9 @@ def parser() -> argparse.ArgumentParser:
     return result
 
 
-def select_device(devices, address, kinds):
+def select_device(
+    devices: Iterable[DiscoveredHub], address: str, kinds: Collection[HubKind]
+) -> DiscoveredHub:
     device = next((item for item in devices if item.address.lower() == address.lower()), None)
     if device is None:
         raise RuntimeError(f"No supported hub found at {address}; check its address and power")
@@ -68,20 +71,20 @@ def select_device(devices, address, kinds):
     return device
 
 
-async def consume_readings(hub, *, display=False):
+async def consume_readings(hub: Hub, *, display: bool = False) -> None:
     async for reading in hub.readings():
         if display and reading.kind == "distance":
             print(f"port {reading.port}: distance={reading.value} "
                   f"(timestamp {reading.timestamp:.2f})", flush=True)
 
 
-def check_reader(task):
+def check_reader(task: asyncio.Task[None]) -> None:
     if task.done():
         task.result()
         raise RuntimeError("Sensor stream ended unexpectedly")
 
 
-def distance_reading(hub, port, max_age):
+def distance_reading(hub: Hub, port: str, max_age: float) -> int:
     if not hub.connected:
         raise RuntimeError("WeDo hub disconnected")
     if hub.peripherals.get(port) != "distance":
@@ -95,7 +98,9 @@ def distance_reading(hub, port, max_age):
     return reading.value
 
 
-async def wait_for_sensor(hub, port, max_age, reader):
+async def wait_for_sensor(
+    hub: Hub, port: str, max_age: float, reader: asyncio.Task[None]
+) -> int:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         check_reader(reader)
@@ -114,11 +119,14 @@ async def wait_for_sensor(hub, port, max_age, reader):
     raise RuntimeError(f"No fresh distance reading on WeDo port {port} within 10 seconds")
 
 
-def reached(value, threshold, near_is):
+def reached(value: int, threshold: int, near_is: str) -> bool:
     return value <= threshold if near_is == "lower" else value >= threshold
 
 
-async def monitor(wedo, cube, port, threshold, near_is, max_age, reader):
+async def monitor(
+    wedo: Hub, cube: Hub, port: str, threshold: int, near_is: str,
+    max_age: float, reader: asyncio.Task[None]
+) -> int:
     last_value = None
     while True:
         check_reader(reader)
@@ -133,12 +141,14 @@ async def monitor(wedo, cube, port, threshold, near_is, max_age, reader):
         await asyncio.sleep(0.05)
 
 
-async def start_motors(cube, power_a, power_b):
+async def start_motors(cube: Hub, power_a: int, power_b: int) -> None:
     await cube.start_motor("A", power_a)
     await cube.start_motor("B", power_b)
 
 
-async def drive_to_wall(wedo, cube, args, reader):
+async def drive_to_wall(
+    wedo: Hub, cube: Hub, args: argparse.Namespace, reader: asyncio.Task[None]
+) -> None:
     value = await wait_for_sensor(wedo, args.sensor_port, args.sensor_timeout, reader)
     if reached(value, args.threshold, args.near_is):
         print(f"Already at stopping threshold (distance {value}); motors not started.")
@@ -184,7 +194,7 @@ async def drive_to_wall(wedo, cube, args, reader):
                                + "; ".join(failures))
 
 
-async def run(args):
+async def run(args: argparse.Namespace) -> None:
     if args.mode == "drive" and args.wedo.lower() == args.cube.lower():
         raise ValueError("WeDo and Circuit Cube addresses must differ")
     devices = await discover()
@@ -223,7 +233,7 @@ async def run(args):
                 await reader
 
 
-def main():
+def main() -> int:
     args = parser().parse_args()
     try:
         asyncio.run(run(args))
