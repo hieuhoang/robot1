@@ -103,7 +103,7 @@ async def wait_for_sensor(hub, port, max_age, reader):
             raise RuntimeError("WeDo hub disconnected while waiting for sensor")
         try:
             distance = distance_reading(hub, port, max_age)
-            print(f"Distance reading: {distance}")
+            print("distance", distance)
             return distance
         except (HubError, StaleReadingError):
             pass
