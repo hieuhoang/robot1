@@ -41,6 +41,14 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--sensor-port", type=str.upper, choices=("A", "B"), default="A")
     result.add_argument("--sensor-timeout", type=positive_seconds, default=2.0,
                         help="Maximum age of a distance notification in seconds (default: 2)")
+    result.add_argument(
+        "--change-only", action="store_true",
+        help="Accept unchanged readings without a freshness timeout; supervise the robot",
+    )
+    result.add_argument(
+        "--assume-far", action="store_true",
+        help="With --change-only, allow driving without an initial sensor reading",
+    )
     modes = result.add_subparsers(dest="mode", required=True)
     modes.add_parser("observe", help="Print sensor readings without connecting to the motors")
     drive = modes.add_parser("drive", help="Drive until the calibrated threshold is reached")
@@ -84,23 +92,26 @@ def check_reader(task: asyncio.Task[None]) -> None:
         raise RuntimeError("Sensor stream ended unexpectedly")
 
 
-def distance_reading(hub: Hub, port: str, max_age: float) -> int:
+def distance_reading(hub: Hub, port: str, max_age: float | None) -> int:
     if not hub.connected:
         raise RuntimeError("WeDo hub disconnected")
     if hub.peripherals.get(port) != "distance":
         raise RuntimeError(f"No distance sensor attached to WeDo port {port}")
     reading = hub.reading(port, "distance")
+    # print("reading", reading)
     if (isinstance(reading.value, bool) or not isinstance(reading.value, int)
             or not 0 <= reading.value <= 10):
         raise RuntimeError(f"Invalid distance reading on {port}: {reading.value!r}")
-    if not 0 <= time.monotonic() - reading.timestamp <= max_age:
+    if max_age is not None and not 0 <= time.monotonic() - reading.timestamp <= max_age:
         raise StaleReadingError(f"Distance reading on {port} is stale")
+    # print("reading.value", reading.value)
     return reading.value
 
 
 async def wait_for_sensor(
-    hub: Hub, port: str, max_age: float, reader: asyncio.Task[None]
-) -> int:
+    hub: Hub, port: str, max_age: float | None, reader: asyncio.Task[None],
+    *, allow_missing: bool = False,
+) -> int | None:
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         check_reader(reader)
@@ -116,6 +127,18 @@ async def wait_for_sensor(
             if hub.peripherals.get(port) == "distance":
                 raise
         await asyncio.sleep(0.05)
+    if allow_missing:
+        check_reader(reader)
+        if not hub.connected:
+            raise RuntimeError("WeDo hub disconnected while waiting for sensor")
+        if hub.peripherals.get(port) != "distance":
+            raise RuntimeError(f"No distance sensor attached to WeDo port {port}")
+        try:
+            return distance_reading(hub, port, max_age)
+        except HubError:
+            print("WARNING: No distance reading received; starting blind as requested.",
+                  flush=True)
+            return None
     raise RuntimeError(f"No fresh distance reading on WeDo port {port} within 10 seconds")
 
 
@@ -125,14 +148,21 @@ def reached(value: int, threshold: int, near_is: str) -> bool:
 
 async def monitor(
     wedo: Hub, cube: Hub, port: str, threshold: int, near_is: str,
-    max_age: float, reader: asyncio.Task[None]
+    max_age: float | None, reader: asyncio.Task[None], *, allow_missing: bool = False,
 ) -> int:
     last_value = None
     while True:
         check_reader(reader)
         if not cube.connected:
             raise RuntimeError("Circuit Cube disconnected; motors may still be running")
-        value = distance_reading(wedo, port, max_age)
+        try:
+            value = distance_reading(wedo, port, max_age)
+        except HubError:
+            if not allow_missing:
+                raise
+            await asyncio.sleep(0.05)
+            continue
+        allow_missing = False
         if value != last_value:
             print(f"Distance: {value}", flush=True)
             last_value = value
@@ -149,14 +179,17 @@ async def start_motors(cube: Hub, power_a: int, power_b: int) -> None:
 async def drive_to_wall(
     wedo: Hub, cube: Hub, args: argparse.Namespace, reader: asyncio.Task[None]
 ) -> None:
-    value = await wait_for_sensor(wedo, args.sensor_port, args.sensor_timeout, reader)
-    if reached(value, args.threshold, args.near_is):
+    max_age = None if args.change_only else args.sensor_timeout
+    value = await wait_for_sensor(wedo, args.sensor_port, max_age, reader,
+                                  allow_missing=args.assume_far)
+    if value is not None and reached(value, args.threshold, args.near_is):
         print(f"Already at stopping threshold (distance {value}); motors not started.")
         return
 
     start_time = time.monotonic()
     watcher = asyncio.create_task(monitor(wedo, cube, args.sensor_port, args.threshold,
-                                          args.near_is, args.sensor_timeout, reader))
+                                          args.near_is, max_age, reader,
+                                          allow_missing=value is None))
     starter = asyncio.create_task(start_motors(cube, args.power_a, args.power_b))
     try:
         done, _ = await asyncio.wait((watcher, starter), timeout=args.max_seconds,
@@ -195,6 +228,8 @@ async def drive_to_wall(
 
 
 async def run(args: argparse.Namespace) -> None:
+    if args.assume_far and (not args.change_only or args.mode != "drive"):
+        raise ValueError("--assume-far requires --change-only and drive mode")
     if args.mode == "drive" and args.wedo.lower() == args.cube.lower():
         raise ValueError("WeDo and Circuit Cube addresses must differ")
     devices = await discover()
@@ -220,8 +255,12 @@ async def run(args: argparse.Namespace) -> None:
         reader = asyncio.create_task(consume_readings(wedo, display=args.mode == "observe"))
         print("reader", reader)
         try:
-            await wait_for_sensor(wedo, args.sensor_port, args.sensor_timeout, reader)
+            if args.change_only and args.mode == "drive":
+                print("WARNING: Change-only mode cannot detect missing sensor notifications. "
+                      "Supervise the robot and be ready to switch off the Cube.", flush=True)
             if args.mode == "observe":
+                max_age = None if args.change_only else args.sensor_timeout
+                await wait_for_sensor(wedo, args.sensor_port, max_age, reader)
                 print("Move an object towards and away from the sensor; Ctrl+C to exit.", flush=True)
                 await reader
             else:

@@ -63,6 +63,37 @@ If unchanged sensor values are not repeatedly notified, the freshness timeout
 may stop the run early; `--sensor-timeout` changes it, but a longer timeout
 also delays detection of lost telemetry.
 
+Some WeDo sensors report only changes. If confirmed on your hardware, opt in
+to `--change-only` before `drive` to retain the last reading even when it is
+old. An initial reading is still required:
+
+```sh
+python wall_stop.py --wedo WEDO_ADDRESS --sensor-port B --change-only drive \
+  --cube CUBE_ADDRESS --power-a 20 --power-b -20 --threshold 3 --near-is lower
+```
+
+In this mode, **a stopped or missing stream of distance notifications cannot be
+distinguished from an unchanged distance**. A reported detach, hub disconnect,
+stream error, threshold, Ctrl+C, and the maximum driving time still trigger a
+best-effort stop, but they do not detect all sensor failures. Use this mode only
+under close supervision, with the power switch within reach. The powers and
+threshold above are examples; calibrate them for the robot.
+
+If the sensor is detected but sends no initial reading, `--assume-far` can be
+used with `--change-only` and `drive`. After waiting 10 seconds, it allows the
+robot to start without any distance reading. It monitors for readings and stops
+at the threshold once one arrives. It does not assume a sensor is attached if
+the hub has not reported one. For example:
+
+```sh
+python wall_stop.py --wedo WEDO_ADDRESS --sensor-port B --change-only --assume-far \
+  drive --cube CUBE_ADDRESS --power-a 20 --power-b -20 --threshold 3 --near-is lower
+```
+
+**This is a blind start.** The wall may already be close, or the sensor may be
+failing. The time limit is not collision protection. Use only in a clear test
+area with close supervision and the Cube's power switch within reach.
+
 **These are best-effort software safeguards, not collision protection.** The
 motors start sequentially and may travel or coast before stopping. BLE commands
 can be delayed or fail, and disconnection cannot guarantee a stop. Keep the
