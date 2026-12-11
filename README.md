@@ -86,9 +86,14 @@ MotoLoom uses signed power levels from -10 to 10: **10 is full power**, not
 10%. Even level 1 maps to 40% of its speed scale. Check the lowest level with
 the wheels raised, then measure stopping distance away from obstacles.
 
-Set `--poll-interval` after `drive` to control the delay between cached distance
-checks, in seconds. The current default is 0.001 (1 ms); use
-`--poll-interval 0.01` for 10 ms. For example:
+By default, driving now uses MotoLoom's event-driven `wait_for_reading` API:
+the threshold is evaluated when a distance notification is delivered, without
+a periodic cache-check sleep. Motors A/B use MotoLoom's grouped start/stop
+methods, with best-effort rollback after partial startup failure.
+
+For comparison with the previous controller, set `--poll-interval` after
+`drive` to opt into cached polling, in seconds. Use `--poll-interval 0.001`
+for the previous 1 ms interval, or `0.01` for 10 ms. For example:
 
 ```sh
 python wall_stop.py --hub BOOST_ADDRESS --sensor-port C drive \
@@ -97,10 +102,11 @@ python wall_stop.py --hub BOOST_ADDRESS --sensor-port C drive \
 
 The interval must be greater than zero and at most 30 seconds. It applies while
 driving, including waiting for the first reading after a blind start; it does
-not change the initial sensor setup wait, sensor notification rate, or BLE
+not change the initial event-driven sensor setup wait, sensor notification rate, or BLE
 latency. Longer intervals delay threshold and telemetry-failure detection;
 event-loop scheduling can add further delay. The maximum driving time still
-applies independently.
+applies independently. Event-driven mode does not eliminate sensor, BLE, or
+physical stopping delays.
 
 The script requires a fresh sensor reading before starting, stops on threshold,
 and attempts to stop both motors on stale readings, disconnect, errors, Ctrl+C,

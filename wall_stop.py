@@ -8,13 +8,11 @@ import sys
 import time
 from collections.abc import Collection, Iterable
 
-from motoloom import DiscoveredHub, Hub, HubError, HubKind, discover
+from motoloom import (
+    DiscoveredHub, Hub, HubError, HubKind, SensorReading, StaleReadingError, discover,
+)
 
 _DISTANCE_SENSOR_TYPES = ("distance", "color_distance")
-
-
-class StaleReadingError(RuntimeError):
-    pass
 
 
 def positive_seconds(value: str) -> float:
@@ -70,9 +68,9 @@ def parser() -> argparse.ArgumentParser:
                        help="Whether readings decrease or increase when approaching the wall")
     drive.add_argument("--max-seconds", type=positive_seconds, default=5.0,
                        help="Maximum driving time (default: 5 seconds; maximum: 30)")
-    drive.add_argument("--poll-interval", type=positive_seconds, default=0.001,
-                       help="Seconds between cached sensor checks while driving "
-                            "(default: 0.001; maximum: 30)")
+    drive.add_argument("--poll-interval", type=positive_seconds,
+                       help="Opt into cached polling at this interval in seconds "
+                            "(default: event-driven; maximum: 30)")
     return result
 
 
@@ -106,13 +104,15 @@ def distance_reading(hub: Hub, port: str, max_age: float | None) -> int:
     if hub.peripherals.get(port) not in _DISTANCE_SENSOR_TYPES:
         raise RuntimeError(f"No distance sensor attached to sensor hub port {port}")
     reading = hub.reading(port, "distance")
-    # print("reading", reading)
-    if (isinstance(reading.value, bool) or not isinstance(reading.value, int)
-            or not 0 <= reading.value <= 10):
-        raise RuntimeError(f"Invalid distance reading on {port}: {reading.value!r}")
     if max_age is not None and not 0 <= time.monotonic() - reading.timestamp <= max_age:
         raise StaleReadingError(f"Distance reading on {port} is stale")
-    # print("reading.value", reading.value)
+    return distance_value(reading)
+
+
+def distance_value(reading: SensorReading) -> int:
+    if (isinstance(reading.value, bool) or not isinstance(reading.value, int)
+            or not 0 <= reading.value <= 10):
+        raise RuntimeError(f"Invalid distance reading on {reading.port}: {reading.value!r}")
     return reading.value
 
 
@@ -120,34 +120,35 @@ async def wait_for_sensor(
     hub: Hub, port: str, max_age: float | None, reader: asyncio.Task[None],
     *, allow_missing: bool = False,
 ) -> int | None:
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        check_reader(reader)
-        if not hub.connected:
-            raise RuntimeError("Sensor hub disconnected while waiting for sensor")
+    async def fresh_reading() -> SensorReading:
         try:
-            distance = distance_reading(hub, port, max_age)
-            print("distance", distance)
-            return distance
-        except (HubError, StaleReadingError):
-            pass
-        except RuntimeError:
-            if hub.peripherals.get(port) in _DISTANCE_SENSOR_TYPES:
-                raise
-        await asyncio.sleep(0.05)
-    if allow_missing:
+            return await hub.wait_for_reading(port, "distance", max_age=max_age)
+        except StaleReadingError:
+            return await hub.wait_for_reading(port, "distance", max_age=max_age,
+                                              include_cached=False)
+
+    check_reader(reader)
+    try:
+        reading = await asyncio.wait_for(fresh_reading(), timeout=10)
+    except (TimeoutError, asyncio.TimeoutError) as error:
         check_reader(reader)
         if not hub.connected:
-            raise RuntimeError("Sensor hub disconnected while waiting for sensor")
+            raise RuntimeError("Sensor hub disconnected while waiting for sensor") from error
         if hub.peripherals.get(port) not in _DISTANCE_SENSOR_TYPES:
-            raise RuntimeError(f"No distance sensor attached to sensor hub port {port}")
-        try:
-            return distance_reading(hub, port, max_age)
-        except HubError:
-            print("WARNING: No distance reading received; starting blind as requested.",
-                  flush=True)
-            return None
-    raise RuntimeError(f"No fresh distance reading on sensor hub port {port} within 10 seconds")
+            raise RuntimeError(f"No distance sensor attached to sensor hub port {port}") from error
+        if allow_missing:
+            try:
+                hub.reading(port, "distance")
+            except HubError:
+                print("WARNING: No distance reading received; starting blind as requested.",
+                      flush=True)
+                return None
+        raise RuntimeError(
+            f"No fresh distance reading on sensor hub port {port} within 10 seconds"
+        ) from error
+    if hub.peripherals.get(port) not in _DISTANCE_SENSOR_TYPES:
+        raise RuntimeError(f"No distance sensor attached to sensor hub port {port}")
+    return distance_value(reading)
 
 
 def reached(value: int, threshold: int, near_is: str) -> bool:
@@ -156,16 +157,32 @@ def reached(value: int, threshold: int, near_is: str) -> bool:
 
 async def monitor(
     wedo: Hub, cube: Hub, port: str, threshold: int, near_is: str,
-    max_age: float | None, reader: asyncio.Task[None], *, poll_interval: float,
+    max_age: float | None, reader: asyncio.Task[None], *, poll_interval: float | None,
     allow_missing: bool = False,
 ) -> int:
     last_value = None
+    if poll_interval is None:
+        def at_threshold(reading: SensorReading) -> bool:
+            nonlocal last_value
+            value = distance_value(reading)
+            if reached(value, threshold, near_is):
+                return True
+            if value != last_value:
+                print(f"Distance: {value}", flush=True)
+                last_value = value
+            return False
+
+        reading = await wedo.wait_for_reading(port, "distance", predicate=at_threshold,
+                                              max_age=max_age)
+        return distance_value(reading)
     while True:
         check_reader(reader)
         if not cube.connected:
             raise RuntimeError("Motor hub disconnected; motors may still be running")
         try:
             value = distance_reading(wedo, port, max_age)
+        except StaleReadingError:
+            raise
         except HubError:
             if not allow_missing:
                 raise
@@ -178,11 +195,6 @@ async def monitor(
             print(f"Distance: {value}", flush=True)
             last_value = value
         await asyncio.sleep(poll_interval)
-
-
-async def start_motors(cube: Hub, power_a: int, power_b: int) -> None:
-    await cube.start_motor("A", power_a)
-    await cube.start_motor("B", power_b)
 
 
 async def drive_to_wall(
@@ -200,40 +212,32 @@ async def drive_to_wall(
                                           args.near_is, max_age, reader,
                                           poll_interval=args.poll_interval,
                                           allow_missing=value is None))
-    starter = asyncio.create_task(start_motors(cube, args.power_a, args.power_b))
+    starter = asyncio.create_task(cube.start_motors({"A": args.power_a, "B": args.power_b}))
+    disconnected = asyncio.create_task(cube.wait_disconnected())
     stopping_value: int | None = None
     try:
-        done, _ = await asyncio.wait((watcher, starter), timeout=args.max_seconds,
-                                     return_when=asyncio.FIRST_COMPLETED)
-        if starter in done:
-            starter.result()
-        if watcher in done:
-            stopping_value = watcher.result()
-            return
-        if starter not in done:
-            raise RuntimeError("Maximum driving time reached while starting motors")
-        # The first wait may have spent part of the driving budget starting motors.
-        remaining = args.max_seconds - (time.monotonic() - start_time)
-        if remaining <= 0:
-            raise RuntimeError("Maximum driving time reached")
-        try:
-            stopping_value = await asyncio.wait_for(asyncio.shield(watcher), timeout=remaining)
-        except asyncio.TimeoutError as error:
-            raise RuntimeError("Maximum driving time reached before the wall") from error
+        pending = {watcher, starter, disconnected}
+        while True:
+            remaining = max(0, args.max_seconds - (time.monotonic() - start_time))
+            done, pending = await asyncio.wait(pending, timeout=remaining,
+                                                return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                stage = "before the wall" if starter.done() else "while starting motors"
+                raise RuntimeError(f"Maximum driving time reached {stage}")
+            if starter in done:
+                starter.result()
+            if disconnected in done:
+                disconnected.result()
+                raise RuntimeError("Motor hub disconnected; motors may still be running")
+            if watcher in done:
+                stopping_value = watcher.result()
+                break
     finally:
-        for task in (starter, watcher):
+        for task in (starter, watcher, disconnected):
             if not task.done():
                 task.cancel()
-        await asyncio.gather(starter, watcher, return_exceptions=True)
-        failures = []
-        for port in ("A", "B"):
-            try:
-                await asyncio.wait_for(cube.stop_motor(port), timeout=2)
-            except Exception as error:
-                failures.append(f"{port}: {error}")
-        if failures:
-            raise RuntimeError("Could not stop motor(s); switch off the motor hub: "
-                               + "; ".join(failures))
+        await asyncio.gather(starter, watcher, disconnected, return_exceptions=True)
+        await cube.stop_motors(("A", "B"), timeout=2)
         if stopping_value is not None:
             print(f"Stopped at distance reading {stopping_value}.")
 
