@@ -47,13 +47,17 @@ measured direction of change. This is an example, not a calibration:
 
 ```sh
 python wall_stop.py --wedo WEDO_ADDRESS drive --cube CUBE_ADDRESS \
-  --power-a 20 --power-b -20 --threshold 3 --near-is lower
+  --power-a 1 --power-b -1 --threshold 3 --near-is lower
 ```
 
 If discovery identifies the Cube as `possible_circuit_cube`, verify the device
 is yours and add `--confirm-cube` after `drive`. `--near-is lower` stops at or
 below the threshold; `higher` stops at or above it. Use `--help` and
 `python wall_stop.py --wedo WEDO_ADDRESS drive --help` for options.
+
+MotoLoom uses signed power levels from -10 to 10: **10 is full power**, not
+10%. Even level 1 maps to 40% of its speed scale. Check the lowest level with
+the wheels raised, then measure stopping distance away from obstacles.
 
 The script requires a fresh sensor reading before starting, stops on threshold,
 and attempts to stop both motors on stale readings, disconnect, errors, Ctrl+C,
@@ -69,7 +73,7 @@ old. An initial reading is still required:
 
 ```sh
 python wall_stop.py --wedo WEDO_ADDRESS --sensor-port B --change-only drive \
-  --cube CUBE_ADDRESS --power-a 20 --power-b -20 --threshold 3 --near-is lower
+  --cube CUBE_ADDRESS --power-a 1 --power-b -1 --threshold 3 --near-is lower
 ```
 
 In this mode, **a stopped or missing stream of distance notifications cannot be
@@ -87,7 +91,7 @@ the hub has not reported one. For example:
 
 ```sh
 python wall_stop.py --wedo WEDO_ADDRESS --sensor-port B --change-only --assume-far \
-  drive --cube CUBE_ADDRESS --power-a 20 --power-b -20 --threshold 3 --near-is lower
+  drive --cube CUBE_ADDRESS --power-a 1 --power-b -1 --threshold 3 --near-is lower
 ```
 
 **This is a blind start.** The wall may already be close, or the sensor may be

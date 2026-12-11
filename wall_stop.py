@@ -30,8 +30,8 @@ def motor_power(value: str) -> int:
         power = int(value)
     except ValueError as error:
         raise argparse.ArgumentTypeError("must be an integer") from error
-    if not 1 <= abs(power) <= 30:
-        raise argparse.ArgumentTypeError("must be between -30 and 30, excluding zero")
+    if not 1 <= abs(power) <= 10:
+        raise argparse.ArgumentTypeError("must be between -10 and 10, excluding zero")
     return power
 
 
@@ -56,9 +56,9 @@ def parser() -> argparse.ArgumentParser:
     drive.add_argument("--confirm-cube", action="store_true",
                        help="Confirm an unidentified UART device is a Circuit Cube")
     drive.add_argument("--power-a", type=motor_power, required=True,
-                       help="Signed forward power for Cube motor A (-30..-1 or 1..30)")
+                       help="Signed motor A power (-10..-1 or 1..10; 10 is full power)")
     drive.add_argument("--power-b", type=motor_power, required=True,
-                       help="Signed forward power for Cube motor B (-30..-1 or 1..30)")
+                       help="Signed motor B power (-10..-1 or 1..10; 10 is full power)")
     drive.add_argument("--threshold", type=int, choices=range(11), required=True,
                        help="Calibrated stopping value on the 0–10 sensor scale")
     drive.add_argument("--near-is", choices=("lower", "higher"), required=True,
@@ -160,15 +160,15 @@ async def monitor(
         except HubError:
             if not allow_missing:
                 raise
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.01)
             continue
         allow_missing = False
+        if reached(value, threshold, near_is):
+            return value
         if value != last_value:
             print(f"Distance: {value}", flush=True)
             last_value = value
-        if reached(value, threshold, near_is):
-            return value
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.01)
 
 
 async def start_motors(cube: Hub, power_a: int, power_b: int) -> None:
@@ -191,14 +191,14 @@ async def drive_to_wall(
                                           args.near_is, max_age, reader,
                                           allow_missing=value is None))
     starter = asyncio.create_task(start_motors(cube, args.power_a, args.power_b))
+    stopping_value: int | None = None
     try:
         done, _ = await asyncio.wait((watcher, starter), timeout=args.max_seconds,
                                      return_when=asyncio.FIRST_COMPLETED)
         if starter in done:
             starter.result()
         if watcher in done:
-            value = watcher.result()
-            print(f"Stopping at distance {value}.")
+            stopping_value = watcher.result()
             return
         if starter not in done:
             raise RuntimeError("Maximum driving time reached while starting motors")
@@ -207,10 +207,9 @@ async def drive_to_wall(
         if remaining <= 0:
             raise RuntimeError("Maximum driving time reached")
         try:
-            value = await asyncio.wait_for(asyncio.shield(watcher), timeout=remaining)
+            stopping_value = await asyncio.wait_for(asyncio.shield(watcher), timeout=remaining)
         except asyncio.TimeoutError as error:
             raise RuntimeError("Maximum driving time reached before the wall") from error
-        print(f"Stopping at distance {value}.")
     finally:
         for task in (starter, watcher):
             if not task.done():
@@ -225,6 +224,8 @@ async def drive_to_wall(
         if failures:
             raise RuntimeError("Could not stop motor(s); switch off the Cube: "
                                + "; ".join(failures))
+        if stopping_value is not None:
+            print(f"Stopped at distance reading {stopping_value}.")
 
 
 async def run(args: argparse.Namespace) -> None:
